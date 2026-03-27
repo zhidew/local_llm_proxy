@@ -1,0 +1,45 @@
+{
+  "proxy": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "requestTimeout": 600,
+    "defaultRoute": "glm",
+    "defaultModel": "GLM-4.7",
+    "debug": true
+  },
+  "routes": [
+    {
+      "id": "glm",
+      "label": "GLM Primary",
+      "enabled": true,
+      "baseUrl": "http://127.0.0.1:8001/v1",
+      "chatPath": "/chat/completions",
+      "responsePath": "/responses",
+      "modelsPath": "/models",
+      "apiKey": "",
+      "modelId": "GLM-4.7",
+      "interactionMode": "response:chat",
+      "headers": {},
+      "limits": {
+        "maxOutputTokens": 8192,
+        "requestTimeout": 120
+      }
+    },
+    {
+      "id": "qwen",
+      "label": "Qwen Coder",
+      "enabled": true,
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "chatPath": "/chat/completions",
+      "responsePath": "/responses",
+      "modelsPath": "/models",
+      "apiKey": "",
+      "modelId": "qwen2.5-coder:32b",
+      "interactionMode": "response:chat",
+      "headers": {},
+      "limits": {
+        "maxOutputTokens": 8192
+      }
+    }
+  ]
+}

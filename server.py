@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import argparse
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 
 JsonDict = dict[str, Any]
+EventLogger = Any
 
 
 def new_id(prefix: str) -> str:
@@ -39,6 +43,92 @@ def join_url(base_url: str, path: str) -> str:
     return base_url.rstrip("/") + "/" + path.lstrip("/")
 
 
+def load_dotenv_file(path: str | os.PathLike[str] = ".env") -> dict[str, str]:
+    dotenv_path = Path(path)
+    if not dotenv_path.exists():
+        return {}
+
+    values: dict[str, str] = {}
+    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def env_get(env: dict[str, str], key: str, default: str | None = None) -> str | None:
+    value = env.get(key)
+    return default if value is None or value == "" else value
+
+
+def split_csv(value: str | None) -> tuple[str, ...]:
+    if not value:
+        return ()
+    return tuple(part.strip() for part in value.split(",") if part.strip())
+
+
+def parse_jsonish_object(value: str | None) -> JsonDict:
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def parse_interaction_mode(value: str | None) -> tuple[str, str]:
+    default_mode = ("response", "chat")
+    if not value:
+        return default_mode
+    parts = [part.strip().lower() for part in value.split(":", 1)]
+    if len(parts) != 2:
+        return default_mode
+    if parts[0] not in {"chat", "response"} or parts[1] not in {"chat", "response"}:
+        return default_mode
+    return parts[0], parts[1]
+
+
+@dataclass(frozen=True)
+class UpstreamRoute:
+    route_id: str
+    base_url: str
+    chat_path: str = "/chat/completions"
+    response_path: str = "/responses"
+    models_path: str = "/models"
+    api_key: str | None = None
+    label: str | None = None
+    models: tuple[str, ...] = ()
+    extra_headers: JsonDict = field(default_factory=dict)
+    limits: JsonDict = field(default_factory=dict)
+    enabled: bool = True
+    interaction_mode: str = "response:chat"
+
+    @property
+    def primary_model(self) -> str | None:
+        return self.models[0] if self.models else None
+
+    @property
+    def input_api(self) -> str:
+        return parse_interaction_mode(self.interaction_mode)[0]
+
+    @property
+    def output_api(self) -> str:
+        return parse_interaction_mode(self.interaction_mode)[1]
+
+
 @dataclass(frozen=True)
 class ProxyConfig:
     host: str = "127.0.0.1"
@@ -49,27 +139,197 @@ class ProxyConfig:
     upstream_api_key: str | None = None
     request_timeout: float = 600.0
     default_model: str | None = None
+    default_route_id: str | None = None
+    routes: tuple[UpstreamRoute, ...] = ()
+    debug: bool = False
 
     @classmethod
     def from_env(cls) -> "ProxyConfig":
-        upstream_api_key = os.environ.get("UPSTREAM_API_KEY") or None
-        default_model = os.environ.get("DEFAULT_MODEL") or None
+        file_env = load_dotenv_file()
+        merged_env = {**file_env, **os.environ}
+        return cls.from_mapping(merged_env)
+
+    @classmethod
+    def from_mapping(cls, env: dict[str, str]) -> "ProxyConfig":
+        default_model = env_get(env, "DEFAULT_MODEL")
+        routes = load_routes_from_env(env, default_model=default_model)
+        default_route_id = env_get(env, "DEFAULT_ROUTE")
+        if not default_route_id and routes:
+            default_route_id = routes[0].route_id
+        primary_route = routes[0] if routes else None
         return cls(
-            host=os.environ.get("PROXY_HOST", "127.0.0.1"),
-            port=int(os.environ.get("PROXY_PORT", "8765")),
-            upstream_base_url=os.environ.get(
-                "UPSTREAM_BASE_URL",
-                "http://127.0.0.1:11434/v1",
-            ),
-            upstream_chat_path=os.environ.get(
-                "UPSTREAM_CHAT_PATH",
-                "/chat/completions",
-            ),
-            upstream_models_path=os.environ.get("UPSTREAM_MODELS_PATH", "/models"),
-            upstream_api_key=upstream_api_key,
-            request_timeout=float(os.environ.get("REQUEST_TIMEOUT", "600")),
+            host=env_get(env, "PROXY_HOST", "127.0.0.1") or "127.0.0.1",
+            port=int(env_get(env, "PROXY_PORT", "8765") or "8765"),
+            upstream_base_url=(primary_route.base_url if primary_route else "http://127.0.0.1:11434/v1"),
+            upstream_chat_path=(primary_route.chat_path if primary_route else "/chat/completions"),
+            upstream_models_path=(primary_route.models_path if primary_route else "/models"),
+            upstream_api_key=(primary_route.api_key if primary_route else None),
+            request_timeout=float(env_get(env, "REQUEST_TIMEOUT", "600") or "600"),
             default_model=default_model,
+            default_route_id=default_route_id,
+            routes=routes,
+            debug=(env_get(env, "DEBUG", "false") or "false").lower() in {"1", "true", "yes", "on"},
         )
+
+    @classmethod
+    def from_json_file(cls, path: str | os.PathLike[str]) -> "ProxyConfig":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        proxy = data.get("proxy") or {}
+        routes_data = data.get("routes") or []
+        routes: list[UpstreamRoute] = []
+        for index, route_data in enumerate(routes_data):
+            if not isinstance(route_data, dict):
+                continue
+            route_id = str(route_data.get("id") or f"route{index + 1}")
+            base_url = str(route_data.get("baseUrl") or "").strip()
+            if not base_url:
+                continue
+            model_ids = route_data.get("modelIds") or route_data.get("models") or route_data.get("modelId") or []
+            if isinstance(model_ids, str):
+                model_ids = [part.strip() for part in model_ids.split(",") if part.strip()]
+            routes.append(
+                UpstreamRoute(
+                    route_id=route_id,
+                    label=(str(route_data.get("label")).strip() if route_data.get("label") else None),
+                    base_url=base_url,
+                    chat_path=str(route_data.get("chatPath") or "/chat/completions"),
+                    response_path=str(route_data.get("responsePath") or "/responses"),
+                    models_path=str(route_data.get("modelsPath") or "/models"),
+                    api_key=(str(route_data.get("apiKey")).strip() if route_data.get("apiKey") else None),
+                    models=tuple(str(model).strip() for model in model_ids if str(model).strip()),
+                    extra_headers=dict(route_data.get("headers") or {}),
+                    limits=dict(route_data.get("limits") or {}),
+                    enabled=bool(route_data.get("enabled", True)),
+                    interaction_mode=str(route_data.get("interactionMode") or "response:chat"),
+                )
+            )
+
+        default_route_id = proxy.get("defaultRoute") or proxy.get("defaultRouteId")
+        if not default_route_id and routes:
+            default_route_id = routes[0].route_id
+        primary_route = routes[0] if routes else None
+        return cls(
+            host=str(proxy.get("host") or "127.0.0.1"),
+            port=int(proxy.get("port") or 8765),
+            upstream_base_url=(primary_route.base_url if primary_route else "http://127.0.0.1:11434/v1"),
+            upstream_chat_path=(primary_route.chat_path if primary_route else "/chat/completions"),
+            upstream_models_path=(primary_route.models_path if primary_route else "/models"),
+            upstream_api_key=(primary_route.api_key if primary_route else None),
+            request_timeout=float(proxy.get("requestTimeout") or 600),
+            default_model=(str(proxy.get("defaultModel")).strip() if proxy.get("defaultModel") else None),
+            default_route_id=(str(default_route_id).strip() if default_route_id else None),
+            routes=tuple(routes),
+            debug=bool(proxy.get("debug", False)),
+        )
+
+
+def load_routes_from_env(env: dict[str, str], default_model: str | None) -> tuple[UpstreamRoute, ...]:
+    route_ids: list[str] = []
+    for key in env:
+        if key.startswith("ROUTE__"):
+            parts = key.split("__", 2)
+            if len(parts) == 3 and parts[1] and parts[1] not in route_ids:
+                route_ids.append(parts[1])
+
+    routes: list[UpstreamRoute] = []
+    if route_ids:
+        for route_id in route_ids:
+            prefix = f"ROUTE__{route_id}__"
+            base_url = env_get(env, f"{prefix}BASE_URL")
+            if not base_url:
+                continue
+            route = UpstreamRoute(
+                route_id=route_id,
+                label=env_get(env, f"{prefix}LABEL"),
+                base_url=base_url,
+                chat_path=env_get(env, f"{prefix}CHAT_PATH", "/chat/completions") or "/chat/completions",
+                response_path=env_get(env, f"{prefix}RESPONSE_PATH", "/responses") or "/responses",
+                models_path=env_get(env, f"{prefix}MODELS_PATH", "/models") or "/models",
+                api_key=env_get(env, f"{prefix}API_KEY"),
+                models=split_csv(env_get(env, f"{prefix}MODELS")),
+                extra_headers=parse_jsonish_object(env_get(env, f"{prefix}HEADERS_JSON")),
+                limits=parse_jsonish_object(env_get(env, f"{prefix}LIMITS_JSON")),
+                enabled=(env_get(env, f"{prefix}ENABLED", "true") or "true").lower() in {"1", "true", "yes", "on"},
+                interaction_mode=env_get(env, f"{prefix}INTERACTION_MODE", "response:chat") or "response:chat",
+            )
+            routes.append(route)
+        if routes:
+            return tuple(routes)
+
+    legacy_models = split_csv(default_model)
+    return (
+        UpstreamRoute(
+            route_id="default",
+            base_url=env_get(env, "UPSTREAM_BASE_URL", "http://127.0.0.1:11434/v1") or "http://127.0.0.1:11434/v1",
+            chat_path=env_get(env, "UPSTREAM_CHAT_PATH", "/chat/completions") or "/chat/completions",
+            response_path=env_get(env, "UPSTREAM_RESPONSE_PATH", "/responses") or "/responses",
+            models_path=env_get(env, "UPSTREAM_MODELS_PATH", "/models") or "/models",
+            api_key=env_get(env, "UPSTREAM_API_KEY"),
+            models=legacy_models,
+            extra_headers=parse_jsonish_object(env_get(env, "UPSTREAM_HEADERS_JSON")),
+            limits=parse_jsonish_object(env_get(env, "UPSTREAM_LIMITS_JSON")),
+            interaction_mode=env_get(env, "INTERACTION_MODE", "response:chat") or "response:chat",
+        ),
+    )
+
+
+def route_for_model(config: ProxyConfig, model_name: str | None) -> UpstreamRoute:
+    enabled_routes = tuple(route for route in config.routes if route.enabled)
+    if not enabled_routes:
+        raise ProxyError(500, "No upstream routes configured")
+
+    if model_name:
+        lowered_model = model_name.lower()
+        for route in enabled_routes:
+            if any(candidate.lower() == lowered_model for candidate in route.models):
+                return route
+
+    if config.default_route_id:
+        for route in enabled_routes:
+            if route.route_id == config.default_route_id:
+                return route
+
+    return enabled_routes[0]
+
+
+def route_for_request(config: ProxyConfig, model_name: str | None, incoming_api: str) -> UpstreamRoute:
+    enabled_routes = tuple(route for route in config.routes if route.enabled and route.input_api == incoming_api)
+    if not enabled_routes:
+        raise ProxyError(500, f"No enabled routes configured for incoming `{incoming_api}` requests")
+
+    if model_name:
+        lowered_model = model_name.lower()
+        for route in enabled_routes:
+            if any(candidate.lower() == lowered_model for candidate in route.models):
+                return route
+
+    if config.default_route_id:
+        for route in enabled_routes:
+            if route.route_id == config.default_route_id:
+                return route
+
+    return enabled_routes[0]
+
+
+def list_configured_models(config: ProxyConfig) -> list[JsonDict]:
+    seen: set[str] = set()
+    models: list[JsonDict] = []
+    for route in config.routes:
+        if not route.enabled:
+            continue
+        for model_name in route.models:
+            lowered = model_name.lower()
+            if lowered in seen:
+                continue
+            seen.add(lowered)
+            models.append(
+                {
+                    "id": model_name,
+                    "object": "model",
+                    "owned_by": route.route_id,
+                }
+            )
+    return models
 
 
 class ResponseStore:
@@ -347,9 +607,14 @@ def responses_text_format_to_chat_response_format(text_config: Any) -> JsonDict 
     return None
 
 
-def build_chat_request(body: JsonDict, conversation_items: list[JsonDict], config: ProxyConfig) -> JsonDict:
+def build_chat_request(
+    body: JsonDict,
+    conversation_items: list[JsonDict],
+    config: ProxyConfig,
+    route: UpstreamRoute,
+) -> JsonDict:
     payload: JsonDict = {
-        "model": body.get("model") or config.default_model,
+        "model": body.get("model") or config.default_model or route.primary_model,
         "messages": items_to_chat_messages(conversation_items, instructions=body.get("instructions")),
         "stream": bool(body.get("stream")),
     }
@@ -373,6 +638,15 @@ def build_chat_request(body: JsonDict, conversation_items: list[JsonDict], confi
 
     if "max_output_tokens" in body:
         payload["max_tokens"] = body["max_output_tokens"]
+    elif route.limits.get("defaultMaxOutputTokens") is not None:
+        payload["max_tokens"] = route.limits["defaultMaxOutputTokens"]
+
+    route_max_output_tokens = route.limits.get("maxOutputTokens")
+    if route_max_output_tokens is not None and payload.get("max_tokens") is not None:
+        try:
+            payload["max_tokens"] = min(int(payload["max_tokens"]), int(route_max_output_tokens))
+        except (TypeError, ValueError):
+            pass
 
     chat_tools = responses_tools_to_chat_tools(body.get("tools"))
     if chat_tools:
@@ -385,6 +659,163 @@ def build_chat_request(body: JsonDict, conversation_items: list[JsonDict], confi
     response_format = responses_text_format_to_chat_response_format(body.get("text"))
     if response_format is not None:
         payload["response_format"] = response_format
+
+    return payload
+
+
+def chat_messages_to_response_input(messages: Any) -> tuple[list[JsonDict], str | None]:
+    if not isinstance(messages, list):
+        raise ProxyError(400, "`messages` must be a list")
+
+    input_items: list[JsonDict] = []
+    instruction_parts: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "user")
+        content = message.get("content", "")
+        if role in {"system", "developer"}:
+            text = coerce_to_text(content)
+            if text:
+                instruction_parts.append(text)
+            continue
+        if role == "tool":
+            input_items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message.get("tool_call_id"),
+                    "output": coerce_to_text(content),
+                }
+            )
+            continue
+        if role == "assistant" and message.get("tool_calls"):
+            for tool_call in message.get("tool_calls") or []:
+                function_block = tool_call.get("function") or {}
+                input_items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": tool_call.get("id") or new_id("call"),
+                        "name": function_block.get("name") or "tool",
+                        "arguments": normalize_json_string(function_block.get("arguments") or "{}"),
+                    }
+                )
+            assistant_text = coerce_to_text(content)
+            if assistant_text:
+                input_items.append(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": assistant_text}],
+                    }
+                )
+            continue
+        item_role = "assistant" if role == "assistant" else "user"
+        input_items.append(
+            {
+                "type": "message",
+                "role": item_role,
+                "content": normalize_content_parts(content, role=item_role),
+            }
+        )
+
+    instructions = "\n\n".join(part for part in instruction_parts if part).strip() or None
+    return input_items, instructions
+
+
+def chat_tools_to_response_tools(tools: Any) -> list[JsonDict]:
+    if not isinstance(tools, list):
+        return []
+    translated: list[JsonDict] = []
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            continue
+        function_block = tool.get("function") or {}
+        name = function_block.get("name")
+        if not name:
+            continue
+        translated.append(
+            {
+                "type": "function",
+                "name": name,
+                "description": function_block.get("description", ""),
+                "parameters": function_block.get(
+                    "parameters",
+                    {"type": "object", "properties": {}, "additionalProperties": True},
+                ),
+            }
+        )
+    return translated
+
+
+def chat_tool_choice_to_response(tool_choice: Any) -> Any:
+    if isinstance(tool_choice, str):
+        return tool_choice
+    if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+        function_block = tool_choice.get("function") or {}
+        name = function_block.get("name")
+        if name:
+            return {"type": "function", "name": name}
+    return None
+
+
+def chat_response_format_to_responses_text(response_format: Any) -> JsonDict | None:
+    if not isinstance(response_format, dict):
+        return None
+    format_type = response_format.get("type")
+    if format_type == "json_object":
+        return {"format": {"type": "json_object"}}
+    if format_type == "json_schema":
+        schema_block = response_format.get("json_schema") or {}
+        return {
+            "format": {
+                "type": "json_schema",
+                "name": schema_block.get("name"),
+                "schema": schema_block.get("schema"),
+                "strict": schema_block.get("strict"),
+            }
+        }
+    return None
+
+
+def build_responses_request_from_chat(body: JsonDict, config: ProxyConfig, route: UpstreamRoute) -> JsonDict:
+    input_items, instructions = chat_messages_to_response_input(body.get("messages"))
+    payload: JsonDict = {
+        "model": body.get("model") or config.default_model or route.primary_model,
+        "input": input_items,
+        "stream": bool(body.get("stream")),
+    }
+    if not payload["model"]:
+        raise ProxyError(400, "No model provided. Set `model` in the request or configuration.")
+
+    if instructions:
+        payload["instructions"] = instructions
+
+    passthrough_fields = (
+        "temperature",
+        "top_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "user",
+        "seed",
+    )
+    for field in passthrough_fields:
+        if field in body:
+            payload[field] = body[field]
+
+    if "max_tokens" in body:
+        payload["max_output_tokens"] = body["max_tokens"]
+
+    response_tools = chat_tools_to_response_tools(body.get("tools"))
+    if response_tools:
+        payload["tools"] = response_tools
+
+    tool_choice = chat_tool_choice_to_response(body.get("tool_choice"))
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
+
+    text_config = chat_response_format_to_responses_text(body.get("response_format"))
+    if text_config is not None:
+        payload["text"] = text_config
 
     return payload
 
@@ -482,6 +913,58 @@ def build_response_object(
     }
 
 
+def response_output_to_chat_message(output_items: list[JsonDict], output_text: str) -> JsonDict:
+    tool_calls: list[JsonDict] = []
+    content = output_text
+    for item in output_items:
+        if item.get("type") == "function_call":
+            tool_calls.append(
+                {
+                    "id": item.get("call_id") or new_id("call"),
+                    "type": "function",
+                    "function": {
+                        "name": item.get("name") or "tool",
+                        "arguments": normalize_json_string(item.get("arguments") or "{}"),
+                    },
+                }
+            )
+    message: JsonDict = {"role": "assistant", "content": content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return message
+
+
+def responses_usage_to_chat_usage(usage: JsonDict | None) -> JsonDict:
+    usage = usage or {}
+    return {
+        "prompt_tokens": int(usage.get("input_tokens") or 0),
+        "completion_tokens": int(usage.get("output_tokens") or 0),
+        "total_tokens": int(usage.get("total_tokens") or 0),
+    }
+
+
+def response_to_chat_completion(response_payload: JsonDict) -> JsonDict:
+    output_items = response_payload.get("output") or []
+    output_text = coerce_to_text(response_payload.get("output_text"))
+    tool_calls = [item for item in output_items if item.get("type") == "function_call"]
+    finish_reason = "tool_calls" if tool_calls else "stop"
+    message = response_output_to_chat_message(output_items, output_text)
+    return {
+        "id": response_payload.get("id") or new_id("chatcmpl"),
+        "object": "chat.completion",
+        "created": int(response_payload.get("created_at") or now_ts()),
+        "model": response_payload.get("model"),
+        "choices": [
+            {
+                "index": 0,
+                "message": message,
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": responses_usage_to_chat_usage(response_payload.get("usage")),
+    }
+
+
 def response_items_to_input_items(output_items: list[JsonDict]) -> list[JsonDict]:
     items: list[JsonDict] = []
     for item in output_items:
@@ -516,39 +999,48 @@ def extract_bearer_token(headers: JsonDict) -> str | None:
     return authorization
 
 
-def make_upstream_headers(config: ProxyConfig, request_headers: JsonDict, stream: bool) -> JsonDict:
+def make_upstream_headers(route: UpstreamRoute, request_headers: JsonDict, stream: bool) -> JsonDict:
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if stream else "application/json",
     }
-    auth_value = config.upstream_api_key
+    auth_value = route.api_key
     if auth_value:
         headers["Authorization"] = auth_value if auth_value.lower().startswith("bearer ") else f"Bearer {auth_value}"
     else:
         forwarded_auth = extract_bearer_token(request_headers)
         if forwarded_auth:
             headers["Authorization"] = forwarded_auth
+    for key, value in route.extra_headers.items():
+        headers[str(key)] = str(value)
     return headers
 
 
 def open_upstream_json(
     *,
     config: ProxyConfig,
+    route: UpstreamRoute,
     request_headers: JsonDict,
     path: str,
     method: str,
     payload: JsonDict | None = None,
     stream: bool = False,
 ) -> Any:
-    headers = make_upstream_headers(config, request_headers, stream=stream)
+    headers = make_upstream_headers(route, request_headers, stream=stream)
     request = urllib.request.Request(
-        url=join_url(config.upstream_base_url, path),
+        url=join_url(route.base_url, path),
         data=json_bytes(payload) if payload is not None else None,
         headers=headers,
         method=method,
     )
+    timeout = config.request_timeout
     try:
-        return urllib.request.urlopen(request, timeout=config.request_timeout)
+        if route.limits.get("requestTimeout") is not None:
+            timeout = float(route.limits["requestTimeout"])
+    except (TypeError, ValueError):
+        timeout = config.request_timeout
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         raw_body = exc.read()
         try:
@@ -569,11 +1061,14 @@ class StreamingBridge:
         body: JsonDict,
         conversation_items: list[JsonDict],
         upstream_response: Any,
+        route: UpstreamRoute,
     ) -> None:
         self.handler = handler
         self.body = body
         self.conversation_items = conversation_items
         self.upstream_response = upstream_response
+        self.route = route
+        self.started_at = time.time()
 
         self.response_id = new_id("resp")
         self.created_at = now_ts()
@@ -823,6 +1318,15 @@ class StreamingBridge:
                 "conversation_items": self.conversation_items + response_items_to_input_items(ordered_output),
             },
         )
+        self.handler.server.emit_event(
+            "info",
+            "route.stream_completed",
+            route_id=self.route.route_id,
+            route_label=self.route.label,
+            model=final_response.get("model"),
+            duration_ms=int((time.time() - self.started_at) * 1000),
+            output_text_preview=output_text[:160],
+        )
         self._send_event(
             "response.completed",
             {
@@ -877,11 +1381,156 @@ class StreamingBridge:
         return value
 
 
+class ResponseToChatStreamingBridge:
+    def __init__(self, handler: "ProxyHandler", upstream_response: Any) -> None:
+        self.handler = handler
+        self.upstream_response = upstream_response
+        self.response_id: str | None = None
+        self.model: str | None = None
+        self.created = now_ts()
+        self.tool_items: dict[str, JsonDict] = {}
+        self.tool_order: list[str] = []
+        self.saw_tool_calls = False
+
+    def run(self) -> None:
+        data_lines: list[str] = []
+        try:
+            for raw_line in self.upstream_response:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    if data_lines:
+                        self._handle_sse_data("\n".join(data_lines))
+                        data_lines = []
+                    continue
+                if line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+            if data_lines:
+                self._handle_sse_data("\n".join(data_lines))
+        finally:
+            try:
+                self.upstream_response.close()
+            except Exception:
+                pass
+        self._write_done()
+
+    def _handle_sse_data(self, payload: str) -> None:
+        if payload == "[DONE]":
+            return
+        event = json.loads(payload)
+        event_type = event.get("type")
+        response_block = event.get("response") or {}
+        self.response_id = response_block.get("id") or self.response_id or event.get("response_id") or new_id("chatcmpl")
+        self.model = response_block.get("model") or self.model
+
+        if event_type == "response.output_text.delta":
+            self._write_chunk({"content": event.get("delta", "")}, finish_reason=None)
+            return
+
+        if event_type == "response.output_item.added":
+            item = event.get("item") or {}
+            if item.get("type") == "function_call":
+                item_id = item.get("id") or new_id("fc")
+                self.saw_tool_calls = True
+                self.tool_items[item_id] = {
+                    "index": len(self.tool_order),
+                    "id": item.get("call_id") or new_id("call"),
+                    "name": item.get("name") or "",
+                    "arguments": item.get("arguments") or "",
+                }
+                self.tool_order.append(item_id)
+                delta: JsonDict = {
+                    "tool_calls": [
+                        {
+                            "index": self.tool_items[item_id]["index"],
+                            "id": self.tool_items[item_id]["id"],
+                            "type": "function",
+                            "function": {
+                                "name": self.tool_items[item_id]["name"],
+                                "arguments": "",
+                            },
+                        }
+                    ]
+                }
+                self._write_chunk(delta, finish_reason=None)
+            return
+
+        if event_type == "response.function_call_arguments.delta":
+            item_id = event.get("item_id")
+            tool_item = self.tool_items.get(item_id)
+            if not tool_item:
+                return
+            arguments_delta = event.get("delta", "")
+            tool_item["arguments"] += arguments_delta
+            self._write_chunk(
+                {
+                    "tool_calls": [
+                        {
+                            "index": tool_item["index"],
+                            "function": {"arguments": arguments_delta},
+                        }
+                    ]
+                },
+                finish_reason=None,
+            )
+            return
+
+        if event_type == "response.completed":
+            finish_reason = "tool_calls" if self.saw_tool_calls else "stop"
+            self._write_chunk({}, finish_reason=finish_reason)
+
+    def _write_chunk(self, delta: JsonDict, finish_reason: str | None) -> None:
+        payload = {
+            "id": self.response_id or new_id("chatcmpl"),
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+        self.handler.wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+        self.handler.wfile.flush()
+
+    def _write_done(self) -> None:
+        self.handler.wfile.write(b"data: [DONE]\n\n")
+        self.handler.wfile.flush()
+
+
 class ProxyHTTPServer(ThreadingHTTPServer):
-    def __init__(self, server_address: tuple[str, int], config: ProxyConfig):
+    def __init__(self, server_address: tuple[str, int], config: ProxyConfig, event_logger: EventLogger | None = None):
+        if not config.routes:
+            fallback_route = UpstreamRoute(
+                route_id=config.default_route_id or "default",
+                base_url=config.upstream_base_url,
+                chat_path=config.upstream_chat_path,
+                models_path=config.upstream_models_path,
+                api_key=config.upstream_api_key,
+                models=split_csv(config.default_model),
+            )
+            config = ProxyConfig(
+                host=config.host,
+                port=config.port,
+                upstream_base_url=config.upstream_base_url,
+                upstream_chat_path=config.upstream_chat_path,
+                upstream_models_path=config.upstream_models_path,
+                upstream_api_key=config.upstream_api_key,
+                request_timeout=config.request_timeout,
+                default_model=config.default_model,
+                default_route_id=config.default_route_id or "default",
+                routes=(fallback_route,),
+            )
         super().__init__(server_address, ProxyHandler)
         self.config = config
         self.response_store = ResponseStore()
+        self.event_logger = event_logger
+
+    def emit_event(self, level: str, event: str, **data: Any) -> None:
+        payload = {"ts": now_ts(), "level": level, "event": event, **data}
+        if self.event_logger is not None:
+            try:
+                self.event_logger(payload)
+            except Exception:
+                pass
+        if level != "debug" or self.config.debug:
+            print(json.dumps(payload, ensure_ascii=False), file=sys.stdout, flush=True)
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -894,10 +1543,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "ok"})
                 return
             if self.path == "/v1/models":
+                configured_models = list_configured_models(self.server.config)
+                if configured_models:
+                    self._send_json(200, {"object": "list", "data": configured_models})
+                    return
+
+                route = route_for_model(self.server.config, self.server.config.default_model)
                 with open_upstream_json(
                     config=self.server.config,
+                    route=route,
                     request_headers=dict(self.headers.items()),
-                    path=self.server.config.upstream_models_path,
+                    path=route.models_path,
                     method="GET",
                 ) as upstream_response:
                     payload = read_json_response(upstream_response)
@@ -908,6 +1564,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(404, {"error": {"message": f"Unknown path: {self.path}"}})
         except ProxyError as exc:
+            self.server.emit_event("error", "http.get_failed", path=self.path, status=exc.status_code, message=exc.message)
             self._send_json(exc.status_code, exc.to_openai_error())
 
     def do_POST(self) -> None:
@@ -915,8 +1572,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if self.path == "/v1/responses":
                 self._handle_create_response()
                 return
+            if self.path == "/v1/chat/completions":
+                self._handle_create_chat_completion()
+                return
             self._send_json(404, {"error": {"message": f"Unknown path: {self.path}"}})
         except ProxyError as exc:
+            self.server.emit_event("error", "http.post_failed", path=self.path, status=exc.status_code, message=exc.message)
             self._send_json(exc.status_code, exc.to_openai_error())
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -938,9 +1599,31 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._send_json(200, record["response"])
 
     def _handle_create_response(self) -> None:
+        started_at = time.time()
         body = self._read_json_body()
         normalized_input_items = normalize_request_input(body.get("input"))
         body["_normalized_input_items"] = normalized_input_items
+        requested_model = body.get("model") or self.server.config.default_model
+        route = route_for_request(self.server.config, requested_model, incoming_api="response")
+        self.server.emit_event(
+            "info",
+            "route.selected",
+            route_id=route.route_id,
+            route_label=route.label,
+            model=requested_model or route.primary_model,
+            stream=bool(body.get("stream")),
+            interaction_mode=route.interaction_mode,
+        )
+        self.server.emit_event(
+            "debug",
+            "route.debug",
+            route_id=route.route_id,
+            base_url=route.base_url,
+            chat_path=route.chat_path,
+            models=route.models,
+            header_keys=sorted(route.extra_headers.keys()),
+            limits=route.limits,
+        )
 
         previous_response_id = body.get("previous_response_id")
         prior_conversation_items: list[JsonDict] = []
@@ -951,35 +1634,59 @@ class ProxyHandler(BaseHTTPRequestHandler):
             prior_conversation_items = list(previous_record.get("conversation_items", []))
 
         conversation_items = prior_conversation_items + normalized_input_items
-        upstream_payload = build_chat_request(body, conversation_items, self.server.config)
+        if route.output_api == "chat":
+            upstream_payload = build_chat_request(body, conversation_items, self.server.config, route)
+            upstream_path = route.chat_path
+        else:
+            upstream_payload = dict(body)
+            upstream_path = route.response_path
 
         if body.get("stream"):
-            self._stream_response(body, conversation_items, upstream_payload)
+            if route.output_api == "chat":
+                self._stream_response(body, conversation_items, upstream_payload, route)
+            else:
+                self._stream_passthrough(body, upstream_payload, route, upstream_path)
             return
 
-        with open_upstream_json(
-            config=self.server.config,
-            request_headers=dict(self.headers.items()),
-            path=self.server.config.upstream_chat_path,
-            method="POST",
-            payload=upstream_payload,
-        ) as upstream_response:
-            chat_payload = read_json_response(upstream_response)
+        try:
+            with open_upstream_json(
+                config=self.server.config,
+                route=route,
+                request_headers=dict(self.headers.items()),
+                path=upstream_path,
+                method="POST",
+                payload=upstream_payload,
+            ) as upstream_response:
+                upstream_response_payload = read_json_response(upstream_response)
+        except ProxyError:
+            self.server.emit_event(
+                "error",
+                "route.request_failed",
+                route_id=route.route_id,
+                model=upstream_payload.get("model"),
+                duration_ms=int((time.time() - started_at) * 1000),
+            )
+            raise
 
-        choices = chat_payload.get("choices") or []
-        if not choices:
-            raise ProxyError(502, "Upstream returned no choices", chat_payload)
-
-        chat_message = choices[0].get("message") or {}
-        output_items, output_text = chat_message_to_response_output(chat_message)
-        response_id = new_id("resp")
-        response_object = build_response_object(
-            response_id=response_id,
-            body=body,
-            upstream_payload=chat_payload,
-            output_items=output_items,
-            output_text=output_text,
-        )
+        if route.output_api == "chat":
+            choices = upstream_response_payload.get("choices") or []
+            if not choices:
+                raise ProxyError(502, "Upstream returned no choices", upstream_response_payload)
+            chat_message = choices[0].get("message") or {}
+            output_items, output_text = chat_message_to_response_output(chat_message)
+            response_id = new_id("resp")
+            response_object = build_response_object(
+                response_id=response_id,
+                body=body,
+                upstream_payload=upstream_response_payload,
+                output_items=output_items,
+                output_text=output_text,
+            )
+        else:
+            response_object = upstream_response_payload
+            response_id = response_object.get("id") or new_id("resp")
+            output_items = response_object.get("output") or []
+            output_text = coerce_to_text(response_object.get("output_text"))
         self.server.response_store.save(
             response_id,
             {
@@ -988,6 +1695,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "conversation_items": conversation_items + response_items_to_input_items(output_items),
             },
         )
+        self.server.emit_event(
+            "info",
+            "route.request_completed",
+            route_id=route.route_id,
+            route_label=route.label,
+            model=upstream_payload.get("model"),
+            status=response_object.get("status"),
+            duration_ms=int((time.time() - started_at) * 1000),
+            output_text_preview=output_text[:160],
+        )
         self._send_json(200, response_object)
 
     def _stream_response(
@@ -995,15 +1712,26 @@ class ProxyHandler(BaseHTTPRequestHandler):
         body: JsonDict,
         conversation_items: list[JsonDict],
         upstream_payload: JsonDict,
+        route: UpstreamRoute,
     ) -> None:
-        upstream_response = open_upstream_json(
-            config=self.server.config,
-            request_headers=dict(self.headers.items()),
-            path=self.server.config.upstream_chat_path,
-            method="POST",
-            payload=upstream_payload,
-            stream=True,
-        )
+        try:
+            upstream_response = open_upstream_json(
+                config=self.server.config,
+                route=route,
+                request_headers=dict(self.headers.items()),
+                path=route.chat_path,
+                method="POST",
+                payload=upstream_payload,
+                stream=True,
+            )
+        except ProxyError:
+            self.server.emit_event(
+                "error",
+                "route.stream_open_failed",
+                route_id=route.route_id,
+                model=upstream_payload.get("model"),
+            )
+            raise
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1015,7 +1743,142 @@ class ProxyHandler(BaseHTTPRequestHandler):
             body=body,
             conversation_items=conversation_items,
             upstream_response=upstream_response,
+            route=route,
         ).run()
+        self.close_connection = True
+
+    def _stream_passthrough(
+        self,
+        body: JsonDict,
+        upstream_payload: JsonDict,
+        route: UpstreamRoute,
+        upstream_path: str,
+    ) -> None:
+        try:
+            upstream_response = open_upstream_json(
+                config=self.server.config,
+                route=route,
+                request_headers=dict(self.headers.items()),
+                path=upstream_path,
+                method="POST",
+                payload=upstream_payload,
+                stream=True,
+            )
+        except ProxyError:
+            self.server.emit_event(
+                "error",
+                "route.stream_open_failed",
+                route_id=route.route_id,
+                model=upstream_payload.get("model"),
+            )
+            raise
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            for chunk in upstream_response:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        finally:
+            try:
+                upstream_response.close()
+            except Exception:
+                pass
+        self.close_connection = True
+
+    def _handle_create_chat_completion(self) -> None:
+        started_at = time.time()
+        body = self._read_json_body()
+        requested_model = body.get("model") or self.server.config.default_model
+        route = route_for_request(self.server.config, requested_model, incoming_api="chat")
+        self.server.emit_event(
+            "info",
+            "route.selected",
+            route_id=route.route_id,
+            route_label=route.label,
+            model=requested_model or route.primary_model,
+            stream=bool(body.get("stream")),
+            interaction_mode=route.interaction_mode,
+        )
+
+        if route.output_api == "chat":
+            upstream_payload = dict(body)
+            upstream_path = route.chat_path
+        else:
+            upstream_payload = build_responses_request_from_chat(body, self.server.config, route)
+            upstream_path = route.response_path
+
+        if body.get("stream"):
+            if route.output_api == "chat":
+                self._stream_passthrough(body, upstream_payload, route, upstream_path)
+            else:
+                self._stream_chat_from_response(route, upstream_payload)
+            return
+
+        try:
+            with open_upstream_json(
+                config=self.server.config,
+                route=route,
+                request_headers=dict(self.headers.items()),
+                path=upstream_path,
+                method="POST",
+                payload=upstream_payload,
+            ) as upstream_response:
+                upstream_response_payload = read_json_response(upstream_response)
+        except ProxyError:
+            self.server.emit_event(
+                "error",
+                "route.request_failed",
+                route_id=route.route_id,
+                model=upstream_payload.get("model"),
+                duration_ms=int((time.time() - started_at) * 1000),
+            )
+            raise
+
+        if route.output_api == "chat":
+            response_payload = upstream_response_payload
+        else:
+            response_payload = response_to_chat_completion(upstream_response_payload)
+
+        self.server.emit_event(
+            "info",
+            "route.request_completed",
+            route_id=route.route_id,
+            route_label=route.label,
+            model=response_payload.get("model"),
+            duration_ms=int((time.time() - started_at) * 1000),
+        )
+        self._send_json(200, response_payload)
+
+    def _stream_chat_from_response(self, route: UpstreamRoute, upstream_payload: JsonDict) -> None:
+        try:
+            upstream_response = open_upstream_json(
+                config=self.server.config,
+                route=route,
+                request_headers=dict(self.headers.items()),
+                path=route.response_path,
+                method="POST",
+                payload=upstream_payload,
+                stream=True,
+            )
+        except ProxyError:
+            self.server.emit_event(
+                "error",
+                "route.stream_open_failed",
+                route_id=route.route_id,
+                model=upstream_payload.get("model"),
+            )
+            raise
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        ResponseToChatStreamingBridge(self, upstream_response).run()
         self.close_connection = True
 
     def _read_json_body(self) -> JsonDict:
@@ -1038,16 +1901,24 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(encoded)
 
 
-def create_server(config: ProxyConfig) -> ProxyHTTPServer:
-    return ProxyHTTPServer((config.host, config.port), config)
+def create_server(config: ProxyConfig, event_logger: EventLogger | None = None) -> ProxyHTTPServer:
+    return ProxyHTTPServer((config.host, config.port), config, event_logger=event_logger)
 
 
 def main() -> None:
-    config = ProxyConfig.from_env()
+    parser = argparse.ArgumentParser(description="Responses-to-chat proxy")
+    parser.add_argument("--config-json", help="Path to JSON config file", default=None)
+    args = parser.parse_args()
+
+    config = ProxyConfig.from_json_file(args.config_json) if args.config_json else ProxyConfig.from_env()
     server = create_server(config)
+    route_summaries = ", ".join(
+        f"{route.route_id}:{route.base_url} [{', '.join(route.models) if route.models else '*'}]"
+        for route in config.routes
+    )
     print(
         f"Starting proxy on http://{config.host}:{config.port} "
-        f"-> {join_url(config.upstream_base_url, config.upstream_chat_path)}"
+        f"with routes: {route_summaries or 'none'}"
     )
     try:
         server.serve_forever()
